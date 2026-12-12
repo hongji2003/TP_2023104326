@@ -271,8 +271,8 @@ class CircuitSynthesizerApp(tk.Tk):
 
         tk.Label(
             c_analog,
-            text="• 목표 이득(|Av|) · Pole 기반 E24 소자 자동 합성\n"
-                 "• R1/Rf/Rg 슬라이더 실시간 튜닝 & MNA 정밀 전력 분해\n"
+            text="• 목표 이득(|Av|) · 차단주파수(fc) 기반 E24 소자 자동 합성\n"
+                 "• Main Target(Performance·Area·Power) · ±V_supply · R 슬라이더 튜닝\n"
                  "• Bode · Pole-Zero · 몬테카를로 · SNR/LSM · GD 최적화",
             font=("Malgun Gothic", 10), bg="#FFFFFF", fg="#475569",
             anchor="w", justify="left", wraplength=456
@@ -416,35 +416,16 @@ class CircuitSynthesizerApp(tk.Tk):
         self.wiz_pmax = self._wiz_entry(spec_card, "최대 허용 전력 P_max (μW)", "3000")
         self.wiz_amax = self._wiz_entry(spec_card, "최대 허용 면적 A_max (μm²)", "25000")
 
-        # Filter Spec mode: fc vs Pole
-        sm_box = tk.Frame(spec_card, bg="#F8FAFC", highlightbackground="#E2E8F0", highlightthickness=1)
-        sm_box.pack(fill=tk.X, padx=18, pady=(6, 4))
-        tk.Label(sm_box, text="필터 목표:", font=("Malgun Gothic", 8, "bold"), bg="#F8FAFC", fg="#334155").pack(side=tk.LEFT, padx=6, pady=4)
-        self.wiz_spec_mode = tk.StringVar(value="fc")
-        ttk.Radiobutton(
-            sm_box, text="차단주파수 fc", variable=self.wiz_spec_mode, value="fc",
-            command=self._toggle_wiz_spec_inputs
-        ).pack(side=tk.LEFT, padx=4)
-        ttk.Radiobutton(
-            sm_box, text="Pole(-σ±jωd)", variable=self.wiz_spec_mode, value="pole",
-            command=self._toggle_wiz_spec_inputs
-        ).pack(side=tk.LEFT, padx=4)
+        # Cutoff Frequency Inputs (fc for LPF/HPF, fL & fH for BPF)
+        self.wiz_fc_box = tk.Frame(spec_card, bg="#FFFFFF")
+        self.wiz_fc_box.pack(fill=tk.X)
+        self.wiz_fc1_row, self.wiz_fc1_lbl, self.wiz_fc1 = self._wiz_entry_full(self.wiz_fc_box, "차단주파수 fc (Hz)", "1000")
+        self.wiz_fc2_row, self.wiz_fc2_lbl, self.wiz_fc2 = self._wiz_entry_full(self.wiz_fc_box, "상한주파수 fH (Hz)", "5000")
 
-        self.wiz_spec_dyn = tk.Frame(spec_card, bg="#FFFFFF")
-        self.wiz_spec_dyn.pack(fill=tk.X)
-
-        self.wiz_fc_box = tk.Frame(self.wiz_spec_dyn, bg="#FFFFFF")
-        self.wiz_fc1 = self._wiz_entry(self.wiz_fc_box, "차단주파수 fc1 (Hz)", "1000")
-        self.wiz_fc2 = self._wiz_entry(self.wiz_fc_box, "상한주파수 fc2 (Hz, BPF)", "5000")
-
-        self.wiz_pole_box = tk.Frame(self.wiz_spec_dyn, bg="#FFFFFF")
-        self.wiz_sigma = self._wiz_entry(self.wiz_pole_box, "Pole 실수부 σ (rad/s)", "4443")
-        self.wiz_wd = self._wiz_entry(self.wiz_pole_box, "Pole 허수부 ωd (rad/s)", "4443")
-
-        # Optimization Priority (Default: Performance 최우선)
+        # Main Target
         opt_row = tk.Frame(spec_card, bg="#F8FAFC", highlightbackground="#E2E8F0", highlightthickness=1)
-        opt_row.pack(fill=tk.X, padx=18, pady=(6, 4))
-        tk.Label(opt_row, text="최적화:", font=("Malgun Gothic", 8, "bold"), bg="#F8FAFC", fg="#334155").pack(side=tk.LEFT, padx=(6, 2), pady=4)
+        opt_row.pack(fill=tk.X, padx=18, pady=(8, 6))
+        tk.Label(opt_row, text="Main Target:", font=("Malgun Gothic", 8, "bold"), bg="#F8FAFC", fg="#334155").pack(side=tk.LEFT, padx=(6, 2), pady=4)
         self.wiz_opt_mode = tk.StringVar(value="performance")
         ttk.Radiobutton(opt_row, text="Performance", variable=self.wiz_opt_mode, value="performance").pack(side=tk.LEFT, padx=2)
         ttk.Radiobutton(opt_row, text="Area", variable=self.wiz_opt_mode, value="area").pack(side=tk.LEFT, padx=2)
@@ -452,6 +433,7 @@ class CircuitSynthesizerApp(tk.Tk):
 
         self.wiz_v1_ac = self._wiz_entry(spec_card, "입력 진폭 V1 AC (V)", "1.0")
         self.wiz_v1_freq = self._wiz_entry(spec_card, "입력 주파수 (Hz)", "200")
+        self.wiz_vsupply = self._wiz_entry(spec_card, "공급 전압 ±V_supply (V)", "15.0")
 
         tk.Label(
             spec_card, text="※ 결과 화면에서 R1/Rf/Rg 슬라이더를 드래그해\n   실시간으로 파형과 Power/Area 변화를 볼 수 있습니다.",
@@ -471,23 +453,32 @@ class CircuitSynthesizerApp(tk.Tk):
 
         self._pick_wiz_amp("OPAMP (일반)")
         self._pick_wiz_flt("LPF - 2차 Sallen-Key")
-        self._toggle_wiz_spec_inputs()
+        self._update_wiz_freq_fields()
         return root
 
-    def _toggle_wiz_spec_inputs(self):
-        if self.wiz_spec_mode.get() == "fc":
-            self.wiz_pole_box.pack_forget()
-            self.wiz_fc_box.pack(fill=tk.X)
+    def _update_wiz_freq_fields(self):
+        flt_code = FILTER_MAP.get(self.wiz_flt_var.get(), "LPF_SK")
+        is_bpf = flt_code in ("BPF_1ST", "BPF_SK", "BPF_MFB")
+        if is_bpf:
+            self.wiz_fc1_lbl.config(text="하한주파수 fL (Hz)")
+            self.wiz_fc2_lbl.config(text="상한주파수 fH (Hz)")
+            if not self.wiz_fc2_row.winfo_ismapped():
+                self.wiz_fc2_row.pack(fill=tk.X, padx=18, pady=3)
         else:
-            self.wiz_fc_box.pack_forget()
-            self.wiz_pole_box.pack(fill=tk.X)
+            self.wiz_fc1_lbl.config(text="차단주파수 fc (Hz)")
+            self.wiz_fc2_row.pack_forget()
 
-    def _wiz_entry(self, parent, label, default):
+    def _wiz_entry_full(self, parent, label, default):
         row = tk.Frame(parent, bg="#FFFFFF")
         row.pack(fill=tk.X, padx=18, pady=3)
-        tk.Label(row, text=label, font=("Malgun Gothic", 8), bg="#FFFFFF", fg="#334155").pack(side=tk.LEFT)
+        lbl = tk.Label(row, text=label, font=("Malgun Gothic", 8), bg="#FFFFFF", fg="#334155")
+        lbl.pack(side=tk.LEFT)
         var = tk.StringVar(value=default)
         ttk.Entry(row, textvariable=var, width=10, justify="right").pack(side=tk.RIGHT)
+        return row, lbl, var
+
+    def _wiz_entry(self, parent, label, default):
+        _, _, var = self._wiz_entry_full(parent, label, default)
         return var
 
     def _pick_wiz_amp(self, label):
@@ -509,6 +500,7 @@ class CircuitSynthesizerApp(tk.Tk):
                 b.config(bg="#0284C7", fg="#FFFFFF")
             else:
                 b.config(bg="#F8FAFC", fg="#1E293B")
+        self._update_wiz_freq_fields()
 
     def _launch_analog_result(self):
         opt = self.wiz_opt_mode.get()
@@ -521,13 +513,12 @@ class CircuitSynthesizerApp(tk.Tk):
             "opamp_mode": self.wiz_opmode_var.get(),
             "filter_label": self.wiz_flt_var.get(),
             "target_gain": self.wiz_gain.get(),
-            "spec_mode": self.wiz_spec_mode.get(),
+            "spec_mode": "fc",
             "fc1": self.wiz_fc1.get(),
             "fc2": self.wiz_fc2.get(),
-            "pole_sigma": self.wiz_sigma.get(),
-            "pole_wd": self.wiz_wd.get(),
             "v1_ac": self.wiz_v1_ac.get(),
             "v1_freq": self.wiz_v1_freq.get(),
+            "v_supply": self.wiz_vsupply.get(),
             "use_target_spec": True,
         }
         self.go_to_step(3)

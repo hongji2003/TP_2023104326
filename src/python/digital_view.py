@@ -980,8 +980,33 @@ class DigitalView(tk.Frame):
             C = int(self.params.get("C", 1)) & 1
             D = int(self.params.get("D", 0)) & 1
             E = int(self.params.get("E", 1)) & 1
+            def _eval_sop_py(m_idx: int) -> int:
+                if sop == "0":
+                    return 0
+                if sop == "1":
+                    return 1
+                var_map = {"A": (m_idx >> 4) & 1, "B": (m_idx >> 3) & 1, "C": (m_idx >> 2) & 1, "D": (m_idx >> 1) & 1, "E": m_idx & 1}
+                for term in terms:
+                    i_c, ok = 0, True
+                    while i_c < len(term):
+                        ch = term[i_c]
+                        if ch in var_map:
+                            if i_c + 1 < len(term) and term[i_c + 1] == "'":
+                                if var_map[ch] != 0:
+                                    ok = False
+                                i_c += 2
+                            else:
+                                if var_map[ch] != 1:
+                                    ok = False
+                                i_c += 1
+                        else:
+                            i_c += 1
+                    if ok:
+                        return 1
+                return 0
+
             active_idx = (A << 4) | (B << 3) | (C << 2) | (D << 1) | E
-            active_f = 1 if cells[active_idx] == 1 else 0
+            active_f = _eval_sop_py(active_idx)
 
             headers = ["Minterm", "A", "B", "C", "D", "E", "F(출력)"]
             rows = []
@@ -999,7 +1024,7 @@ class DigitalView(tk.Frame):
                 m = active_idx if step == 0 else ((active_idx + step * 3) % 32)
                 for v in range(5):
                     wf_data[v].append((m >> (4 - v)) & 1)
-                wf_data[5].append(1 if cells[m] == 1 else 0)
+                wf_data[5].append(_eval_sop_py(m))
 
             res["expression"] = f"F = {sop}"
             res["sop_terms"] = terms
@@ -1557,7 +1582,7 @@ class DigitalView(tk.Frame):
             for hc in res.get("fsm_hit_cycles", []):
                 self.ax_wf.axvspan(hc * 2, hc * 2 + 2, color="#FEE2E2", alpha=0.55)
             self.ax_wf.set_xlabel("Clock Cycle (빨간 음영 = '1011' 시퀀스 검출 시점)", fontsize=8)
-        elif ctype in ("shiftreg", "ring_johnson") and wf_data:
+        elif ctype in ("ff", "counter4", "shiftreg", "ring_johnson") and wf_data:
             n_cyc = len(wf_data[0]) // 2
             self.ax_wf.set_xticks([i * 2 + 1 for i in range(n_cyc)])
             self.ax_wf.set_xticklabels([f"C{i}" for i in range(n_cyc)], fontsize=8)
