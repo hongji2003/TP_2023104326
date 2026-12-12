@@ -411,135 +411,14 @@ struct PowerBreakdown {
     double p_total_uw;
 };
 
-// Rigorous Circuit-Theory Power Calculation based on MNA Node Voltages & Branch Currents
-PowerBreakdown compute_power_mna(
-    const std::string& amp_type,
-    const std::string& opamp_mode,
-    const std::string& filter_type,
-    double R1, double Rf, double Rg,
-    double Rf1, double Cf1, double Rf2, double Cf2,
-    double v1_dc, double v1_ac, double v1_freq,
-    double v2_dc, double v2_ac, double /*v2_freq*/,
-    double iq_ua
-) {
-    int n_opamps_amp = (amp_type == "Instrumentation") ? 3 : 1;
-    int n_opamps_flt = (filter_type == "LPF_1ST" || filter_type == "HPF_1ST" || filter_type == "BPF_1ST")
-                       ? 0
-                       : ((filter_type == "BPF_SK" || filter_type == "BPF_MFB") ? 2 : 1);
-    int n_opamps = n_opamps_amp + n_opamps_flt;
+struct AreaBreakdown {
+    double area_opamp_um2;
+    double area_res_um2;
+    double area_cap_um2;
+    double area_total_um2;
+};
 
-    // 1. Op-Amp Quiescent (Static) Power: P_static = N_opamps * (Vdd - Vss) * Iq
-    double p_static_w = n_opamps * (2.0 * V_RAIL) * (iq_ua * 1e-6);
-
-    // Effective RMS signal voltages (if user enters 0 DC & 0 AC, use small test baseline? No, exact 0 dynamic if 0 signal)
-    double v1_rms2 = v1_dc * v1_dc + 0.5 * v1_ac * v1_ac;
-    double v2_rms2 = v2_dc * v2_dc + 0.5 * v2_ac * v2_ac;
-
-    // Evaluate AMP & Filter MNA at DC (0 Hz) and AC (v1_freq)
-    AmpEval ae_dc = eval_amp_mna(amp_type, opamp_mode, R1, Rf, Rg, 0.0);
-    AmpEval ae_ac = eval_amp_mna(amp_type, opamp_mode, R1, Rf, Rg, v1_freq);
-
-    double vout1_dc = std::real(ae_dc.H1) * v1_dc + std::real(ae_dc.H2) * v2_dc;
-    vout1_dc = std::max(-V_RAIL, std::min(V_RAIL, vout1_dc));
-
-    double vout1_ac_pk = std::abs(ae_ac.H1) * v1_ac + ((amp_type != "OPAMP") ? std::abs(ae_ac.H2) * v2_ac : 0.0);
-    // Account for rail clipping on effective AC swing
-    double max_swing = std::max(0.0, V_RAIL - std::abs(vout1_dc));
-    if (vout1_ac_pk > max_swing) vout1_ac_pk = max_swing;
-    double vout1_rms2 = vout1_dc * vout1_dc + 0.5 * vout1_ac_pk * vout1_ac_pk;
-
-    // 2. Stage 1 AMP Resistor Joule Power (Exact KCL/KVL per topology)
-    double p_res_amp_w = 0.0;
-    double i_amp_fb_dc = 0.0;
-    double i_amp_fb_pk = 0.0;
-
-    if (amp_type == "OPAMP" && opamp_mode == "Non-Inverting") {
-        // V- = V1, I_R1 = V1/R1, I_Rf = (Vout1 - V1)/Rf = V1/R1
-        // Total resistor power = Vout1_rms^2 / (R1 + Rf)
-        p_res_amp_w = vout1_rms2 / (R1 + Rf);
-        i_amp_fb_dc = vout1_dc / (R1 + Rf);
-        i_amp_fb_pk = vout1_ac_pk / (R1 + Rf);
-    }
-    else if (amp_type == "OPAMP" && opamp_mode == "Inverting") {
-        // Virtual ground V- = 0: P_R1 = V1_rms^2 / R1, P_Rf = Vout1_rms^2 / Rf
-        p_res_amp_w = (v1_rms2 / R1) + (vout1_rms2 / Rf);
-        i_amp_fb_dc = vout1_dc / Rf;
-        i_amp_fb_pk = vout1_ac_pk / Rf;
-    }
-    else if (amp_type == "Differential" || amp_type == "Subtractor") {
-        // V+ = V- = (Rf / (R1 + Rf)) * V2
-        double div_k = Rf / (R1 + Rf);
-        double vp_dc = div_k * v2_dc;
-        double vp_ac = div_k * v2_ac;
-        // Divider branch (R1 + Rf to GND from V2): P_div = V2_rms^2 / (R1 + Rf)
-        double p_div = v2_rms2 / (R1 + Rf);
-        // Inverting input branch (V1 to V- through R1)
-        double dv1_dc = v1_dc - vp_dc;
-        double p_r1_inv = (dv1_dc * dv1_dc + 0.5 * (v1_ac * v1_ac + vp_ac * vp_ac)) / R1;
-        // Feedback branch (Vout1 to V- through Rf)
-        double dvf_dc = vout1_dc - vp_dc;
-        double p_rf_inv = (dvf_dc * dvf_dc + 0.5 * (vout1_ac_pk * vout1_ac_pk + vp_ac * vp_ac)) / Rf;
-        p_res_amp_w = p_div + p_r1_inv + p_rf_inv;
-        i_amp_fb_dc = dvf_dc / Rf;
-        i_amp_fb_pk = (vout1_ac_pk + vp_ac) / Rf;
-    }
-    else if (amp_type == "Summing") {
-        // Virtual ground V- = 0: P = V1^2/R1 + V2^2/R1 + Vout1^2/Rf
-        p_res_amp_w = (v1_rms2 / R1) + (v2_rms2 / R1) + (vout1_rms2 / Rf);
-        i_amp_fb_dc = vout1_dc / Rf;
-        i_amp_fb_pk = vout1_ac_pk / Rf;
-    }
-    else { // Instrumentation (3-OpAmp)
-        // Stage A: I_Rg = (V1 - V2) / Rg flows through Rg + 2*R1
-        double dv_in_dc = v1_dc - v2_dc;
-        double dv_in_rms2 = dv_in_dc * dv_in_dc + 0.5 * (v1_ac * v1_ac + v2_ac * v2_ac);
-        double i_rg_rms2 = dv_in_rms2 / (Rg * Rg);
-        double p_stage_a = i_rg_rms2 * (Rg + 2.0 * R1);
-        // Stage B (Difference amp driven by Stage A): approx Vout1_rms^2 / (R1 + Rf) + feedback
-        double p_stage_b = (vout1_rms2 / Rf) + (dv_in_rms2 * std::pow(1.0 + 2.0 * R1 / Rg, 2) / (R1 + Rf));
-        p_res_amp_w = p_stage_a + p_stage_b;
-        i_amp_fb_dc = vout1_dc / Rf + dv_in_dc / Rg;
-        i_amp_fb_pk = vout1_ac_pk / Rf + std::sqrt(2.0 * i_rg_rms2);
-    }
-
-    // 3. Stage 2 Filter Resistor Power & Currents from MNA (exact at DC and AC!)
-    FilterMnaDetail flt_dc = eval_filter_mna_detail(filter_type, Rf1, Cf1, Rf2, Cf2, ae_dc.Zout, 0.0);
-    FilterMnaDetail flt_ac = eval_filter_mna_detail(filter_type, Rf1, Cf1, Rf2, Cf2, ae_ac.Zout, v1_freq);
-
-    double p_res_flt_w = (vout1_dc * vout1_dc) * flt_dc.P_res_unit
-                       + (0.5 * vout1_ac_pk * vout1_ac_pk) * flt_ac.P_res_unit;
-
-    // 4. Op-Amp Class-AB Output Stage Supply Dissipation:
-    // Stage 1 Op-Amp drives both AMP feedback network + Stage 2 Filter input current
-    double i_amp_out_dc = std::abs(i_amp_fb_dc) + std::abs(vout1_dc * std::real(flt_dc.I_in));
-    double i_amp_out_pk = std::abs(i_amp_fb_pk) + vout1_ac_pk * std::abs(flt_ac.I_in);
-    double p_sup_amp_out = V_RAIL * avg_abs_dc_ac(i_amp_out_dc, i_amp_out_pk);
-
-    // Stage 2 Filter Op-Amp(s) drive reactive C + feedback R currents
-    double i_flt_out_dc = std::abs(vout1_dc * std::real(flt_dc.I_opamp));
-    double i_flt_out_pk = vout1_ac_pk * std::abs(flt_ac.I_opamp);
-    double p_sup_flt_out = (n_opamps_flt > 0) ? (V_RAIL * avg_abs_dc_ac(i_flt_out_dc, i_flt_out_pk)) : 0.0;
-
-    // Power drawn from supply rails for driving loads minus power already dissipated in resistors driven by op-amps
-    // Note: In Class-AB stage, P_supply_dynamic = V_rail * avg(|I_out|), which equals P_transistor_loss + P_delivered_to_load.
-    // To avoid double-counting resistor power already counted in p_res_amp_w + p_res_flt_w:
-    double p_opamp_transistor_loss_w = std::max(0.0, (p_sup_amp_out + p_sup_flt_out) - (p_res_amp_w + p_res_flt_w) * 0.5);
-    // Actually let's be exact: P_total_from_supply = P_static + P_sup_amp_out + P_sup_flt_out (+ input source power).
-    // Transistor loss inside Op-Amp output stage = max(0, P_sup_out - P_res_delivered_by_opamp).
-    // For clarity and exact energy conservation:
-    // P_total = P_static + P_res_amp + P_res_flt + P_opamp_out_loss
-    double p_total_w = p_static_w + p_res_amp_w + p_res_flt_w + p_opamp_transistor_loss_w;
-
-    PowerBreakdown pb;
-    pb.p_static_uw    = p_static_w * 1e6;
-    pb.p_res_amp_uw   = p_res_amp_w * 1e6;
-    pb.p_res_flt_uw   = p_res_flt_w * 1e6;
-    pb.p_opamp_out_uw = p_opamp_transistor_loss_w * 1e6;
-    pb.p_total_uw     = p_total_w * 1e6;
-    return pb;
-}
-
-double compute_area_um2(
+AreaBreakdown compute_area_detail(
     const std::string& amp_type,
     const std::string& filter_type,
     double R1, double Rf, double Rg,
@@ -551,25 +430,185 @@ double compute_area_um2(
                        : ((filter_type == "BPF_SK" || filter_type == "BPF_MFB") ? 2 : 1);
     int n_opamps = n_opamps_amp + n_opamps_flt;
 
-    double r_tot = R1 + Rf + ((amp_type == "Instrumentation") ? Rg : 0.0);
-    double c_tot = 0.0;
-    if (filter_type == "LPF_1ST" || filter_type == "HPF_1ST") {
-        r_tot += Rf1;
-        c_tot += Cf1;
-    } else if (filter_type == "LPF_MFB") {
-        r_tot += 2.0 * Rf1 + Rf2;
-        c_tot += Cf1 + Cf2;
-    } else if (filter_type == "HPF_MFB") {
-        r_tot += Rf1 + Rf2;
-        c_tot += 2.0 * Cf1 + Cf2;
-    } else {
-        r_tot += Rf1 + Rf2;
-        c_tot += Cf1 + Cf2;
+    // Exact AMP resistor count per schematic topology
+    double r_amp = 0.0;
+    if (amp_type == "OPAMP") {
+        r_amp = R1 + Rf;
+    } else if (amp_type == "Differential" || amp_type == "Subtractor") {
+        r_amp = 2.0 * R1 + 2.0 * Rf;
+    } else if (amp_type == "Summing") {
+        r_amp = 2.0 * R1 + Rf;
+    } else { // Instrumentation (3-OpAmp: Rg + 2*R1 buffer feedback + 2*R1 + 2*Rf diff stage)
+        r_amp = Rg + 4.0 * R1 + 2.0 * Rf;
     }
-    return n_opamps * AREA_OPAMP + K_R_AREA_OHM * r_tot + K_C_AREA_F * c_tot;
+
+    // Exact Filter R/C count per schematic topology
+    double r_flt = 0.0, c_flt = 0.0;
+    if (filter_type == "LPF_1ST" || filter_type == "HPF_1ST") {
+        r_flt = Rf1;
+        c_flt = Cf1;
+    } else if (filter_type == "LPF_MFB") {
+        r_flt = 2.0 * Rf1 + Rf2;
+        c_flt = Cf1 + Cf2;
+    } else if (filter_type == "HPF_MFB") {
+        r_flt = Rf1 + Rf2;
+        c_flt = 2.0 * Cf1 + Cf2;
+    } else if (filter_type == "BPF_SK") {
+        // 2nd-order SK HPF (0.707*Rf1, 1.414*Rf1, 2*Cf1) + 2nd-order SK LPF (2*Rf2, 1.414*Cf2, 0.707*Cf2)
+        r_flt = 2.12132034 * Rf1 + 2.0 * Rf2;
+        c_flt = 2.0 * Cf1 + 2.12132034 * Cf2;
+    } else if (filter_type == "BPF_MFB") {
+        r_flt = 2.59272486 * Rf1 + 3.0 * Rf2;
+        c_flt = 3.0 * Cf1 + 2.59272486 * Cf2;
+    } else { // BPF_1ST, LPF_SK, HPF_SK
+        r_flt = Rf1 + Rf2;
+        c_flt = Cf1 + Cf2;
+    }
+
+    AreaBreakdown ab;
+    ab.area_opamp_um2 = n_opamps * AREA_OPAMP;
+    ab.area_res_um2   = K_R_AREA_OHM * (r_amp + r_flt);
+    ab.area_cap_um2   = K_C_AREA_F * c_flt;
+    ab.area_total_um2 = ab.area_opamp_um2 + ab.area_res_um2 + ab.area_cap_um2;
+    return ab;
 }
 
-// Synthesize AMP stage E24 resistors from target gain Av and optimization priority (area vs power)
+double compute_area_um2(
+    const std::string& amp_type,
+    const std::string& filter_type,
+    double R1, double Rf, double Rg,
+    double Rf1, double Cf1, double Rf2, double Cf2
+) {
+    return compute_area_detail(amp_type, filter_type, R1, Rf, Rg, Rf1, Cf1, Rf2, Cf2).area_total_um2;
+}
+
+// Rigorous Energy-Conserved Power Calculation based on MNA Node Voltages & Complex Branch Currents
+PowerBreakdown compute_power_mna(
+    const std::string& amp_type,
+    const std::string& opamp_mode,
+    const std::string& filter_type,
+    double R1, double Rf, double Rg,
+    double Rf1, double Cf1, double Rf2, double Cf2,
+    double v1_dc, double v1_ac, double v1_freq,
+    double v2_dc, double v2_ac, double /*v2_freq*/,
+    double iq_ua,
+    double v_rail
+) {
+    int n_opamps_amp = (amp_type == "Instrumentation") ? 3 : 1;
+    int n_opamps_flt = (filter_type == "LPF_1ST" || filter_type == "HPF_1ST" || filter_type == "BPF_1ST")
+                       ? 0
+                       : ((filter_type == "BPF_SK" || filter_type == "BPF_MFB") ? 2 : 1);
+    int n_opamps = n_opamps_amp + n_opamps_flt;
+
+    // 1. Op-Amp Quiescent (Static) Power: P_static = N_opamps * (Vdd - Vss) * Iq
+    double p_static_w = n_opamps * (2.0 * v_rail) * (iq_ua * 1e-6);
+
+    double v1_rms2 = v1_dc * v1_dc + 0.5 * v1_ac * v1_ac;
+    double v2_rms2 = v2_dc * v2_dc + 0.5 * v2_ac * v2_ac;
+
+    AmpEval ae_dc = eval_amp_mna(amp_type, opamp_mode, R1, Rf, Rg, 0.0);
+    AmpEval ae_ac = eval_amp_mna(amp_type, opamp_mode, R1, Rf, Rg, v1_freq);
+
+    double vout1_dc = std::real(ae_dc.H1) * v1_dc + std::real(ae_dc.H2) * v2_dc;
+    vout1_dc = std::max(-v_rail, std::min(v_rail, vout1_dc));
+
+    double vout1_ac_pk = std::abs(ae_ac.H1) * v1_ac + ((amp_type != "OPAMP") ? std::abs(ae_ac.H2) * v2_ac : 0.0);
+    double max_swing = std::max(0.0, v_rail - std::abs(vout1_dc));
+    if (vout1_ac_pk > max_swing) vout1_ac_pk = max_swing;
+    double vout1_rms2 = vout1_dc * vout1_dc + 0.5 * vout1_ac_pk * vout1_ac_pk;
+
+    // 2. Stage 1 AMP Resistor Joule Power & Exact Op-Amp Feedback Current (DC + AC)
+    double p_res_amp_w = 0.0;
+    double i_amp_fb_dc = 0.0;
+    double i_amp_fb_pk = 0.0;
+    double p_amp_deliv_fb_w = 0.0;
+
+    if (amp_type == "OPAMP" && opamp_mode == "Non-Inverting") {
+        p_res_amp_w = vout1_rms2 / (R1 + Rf);
+        i_amp_fb_dc = vout1_dc / (R1 + Rf);
+        i_amp_fb_pk = vout1_ac_pk / (R1 + Rf);
+        p_amp_deliv_fb_w = p_res_amp_w;
+    }
+    else if (amp_type == "OPAMP" && opamp_mode == "Inverting") {
+        p_res_amp_w = (v1_rms2 / R1) + (vout1_rms2 / Rf);
+        i_amp_fb_dc = vout1_dc / Rf;
+        i_amp_fb_pk = vout1_ac_pk / Rf;
+        p_amp_deliv_fb_w = vout1_rms2 / Rf; // Op-Amp supplies Rf; V1 source supplies R1
+    }
+    else if (amp_type == "Differential" || amp_type == "Subtractor") {
+        double div_k = Rf / (R1 + Rf);
+        double vp_dc = div_k * v2_dc;
+        double vp_ac = div_k * v2_ac;
+        double p_div = v2_rms2 / (R1 + Rf);
+        double dv1_dc = v1_dc - vp_dc;
+        double p_r1_inv = (dv1_dc * dv1_dc + 0.5 * (v1_ac * v1_ac + vp_ac * vp_ac)) / R1;
+        double dvf_dc = vout1_dc - vp_dc;
+        double p_rf_inv = (dvf_dc * dvf_dc + 0.5 * (vout1_ac_pk * vout1_ac_pk + vp_ac * vp_ac)) / Rf;
+        p_res_amp_w = p_div + p_r1_inv + p_rf_inv;
+        i_amp_fb_dc = dvf_dc / Rf;
+        i_amp_fb_pk = (vout1_ac_pk + vp_ac) / Rf;
+        p_amp_deliv_fb_w = p_rf_inv;
+    }
+    else if (amp_type == "Summing") {
+        p_res_amp_w = (v1_rms2 / R1) + (v2_rms2 / R1) + (vout1_rms2 / Rf);
+        i_amp_fb_dc = vout1_dc / Rf;
+        i_amp_fb_pk = vout1_ac_pk / Rf;
+        p_amp_deliv_fb_w = vout1_rms2 / Rf;
+    }
+    else { // Instrumentation (3-OpAmp)
+        double dv_in_dc = v1_dc - v2_dc;
+        double dv_in_rms2 = dv_in_dc * dv_in_dc + 0.5 * (v1_ac * v1_ac + v2_ac * v2_ac);
+        double i_rg_rms2 = dv_in_rms2 / (Rg * Rg);
+        double p_stage_a = i_rg_rms2 * (Rg + 2.0 * R1);
+        double p_stage_b = (vout1_rms2 / Rf) + (dv_in_rms2 * std::pow(1.0 + 2.0 * R1 / Rg, 2) / (R1 + Rf));
+        p_res_amp_w = p_stage_a + p_stage_b;
+        i_amp_fb_dc = vout1_dc / Rf + dv_in_dc / Rg;
+        i_amp_fb_pk = vout1_ac_pk / Rf + std::sqrt(2.0 * i_rg_rms2);
+        p_amp_deliv_fb_w = p_stage_a + (vout1_rms2 / Rf);
+    }
+
+    // 3. Stage 2 Filter Resistor Power & Exact Complex Currents from MNA (DC and AC)
+    FilterMnaDetail flt_dc = eval_filter_mna_detail(filter_type, Rf1, Cf1, Rf2, Cf2, ae_dc.Zout, 0.0);
+    FilterMnaDetail flt_ac = eval_filter_mna_detail(filter_type, Rf1, Cf1, Rf2, Cf2, ae_ac.Zout, v1_freq);
+
+    double p_res_flt_w = (vout1_dc * vout1_dc) * flt_dc.P_res_unit
+                       + (0.5 * vout1_ac_pk * vout1_ac_pk) * flt_ac.P_res_unit;
+
+    // 4. Exact Class-AB Output Stage Supply Power minus Delivered Real Load Power
+    // Stage 1 Op-Amp drives AMP feedback current + Filter input current (complex phasor sum!)
+    double i_amp_out_dc = i_amp_fb_dc + vout1_dc * std::real(flt_dc.I_in);
+    Complex i_amp_out_ac_phasor = Complex(i_amp_fb_pk, 0.0) + Complex(vout1_ac_pk, 0.0) * flt_ac.I_in;
+    double i_amp_out_pk = std::abs(i_amp_out_ac_phasor);
+    double p_sup_amp_out = v_rail * avg_abs_dc_ac(i_amp_out_dc, i_amp_out_pk);
+
+    double p_deliv_amp_flt = (vout1_dc * vout1_dc) * std::real(flt_dc.I_in)
+                           + (0.5 * vout1_ac_pk * vout1_ac_pk) * std::real(flt_ac.I_in);
+    double p_loss_amp_out = std::max(0.0, p_sup_amp_out - (p_amp_deliv_fb_w + p_deliv_amp_flt));
+
+    // Stage 2 Filter Op-Amp(s) drive reactive C + feedback R currents
+    double p_loss_flt_out = 0.0;
+    if (n_opamps_flt > 0) {
+        double i_flt_out_dc = vout1_dc * std::real(flt_dc.I_opamp);
+        double i_flt_out_pk = vout1_ac_pk * std::abs(flt_ac.I_opamp);
+        double p_sup_flt_out = v_rail * avg_abs_dc_ac(i_flt_out_dc, i_flt_out_pk);
+        double p_deliv_flt_op = (vout1_dc * vout1_dc) * std::real(flt_dc.H * std::conj(flt_dc.I_opamp))
+                              + (0.5 * vout1_ac_pk * vout1_ac_pk) * std::real(flt_ac.H * std::conj(flt_ac.I_opamp));
+        p_loss_flt_out = std::max(0.0, p_sup_flt_out - p_deliv_flt_op);
+    }
+
+    double p_opamp_transistor_loss_w = p_loss_amp_out + p_loss_flt_out;
+    double p_total_w = p_static_w + p_res_amp_w + p_res_flt_w + p_opamp_transistor_loss_w;
+
+    PowerBreakdown pb;
+    pb.p_static_uw    = p_static_w * 1e6;
+    pb.p_res_amp_uw   = p_res_amp_w * 1e6;
+    pb.p_res_flt_uw   = p_res_flt_w * 1e6;
+    pb.p_opamp_out_uw = p_opamp_transistor_loss_w * 1e6;
+    pb.p_total_uw     = p_total_w * 1e6;
+    return pb;
+}
+
+// Synthesize AMP stage E24 resistors from target gain Av and optimization priority (performance / area / power)
 void synthesize_amp_spec(
     const std::string& amp_type,
     const std::string& opamp_mode,
@@ -578,13 +617,12 @@ void synthesize_amp_spec(
     double& R1_out, double& Rf_out, double& Rg_out
 ) {
     target_gain = std::max(0.1, std::abs(target_gain));
-    double r1_min = (opt_mode == "power") ? 100e3 : ((opt_mode == "performance") ? 2.2e3 : 4.7e3);
-    double r1_max = (opt_mode == "power") ? 1.0e6 : ((opt_mode == "performance") ? 470e3 : 22e3);
+    double r1_min = (opt_mode == "power") ? 150e3 : ((opt_mode == "performance") ? 10e3 : 2.2e3);
+    double r1_max = (opt_mode == "power") ? 470e3 : ((opt_mode == "performance") ? 47e3 : 10e3);
 
     double best_score = 1e30;
     double best_r1 = 10000.0, best_rf = 20000.0, best_rg = 10000.0;
 
-    // Build E24 resistor grid from 1 kOhm to 2.2 MOhm
     std::vector<double> r_grid;
     for (int dec = 3; dec <= 6; ++dec) {
         double scale = std::pow(10.0, dec);
@@ -624,15 +662,15 @@ void synthesize_amp_spec(
         double rel_err = std::abs(actual_g - target_gain) / target_gain;
         double score = 0.0;
         if (opt_mode == "performance") {
-            // Pure accuracy first; tie-break toward 15 kOhm (optimal noise vs loading balance)
-            double mid_tie = std::abs(std::log10(r1) - std::log10(15000.0));
+            // Pure gain accuracy first; tie-break toward 20 kOhm (low thermal noise & accurate matching)
+            double mid_tie = std::abs(std::log10(r1) - std::log10(20000.0));
             score = rel_err * 1000.0 + mid_tie * 0.01;
         } else if (opt_mode == "power") {
-            double ppa_term = (1.0 / (r1 + rf)) * 1e4;
-            score = rel_err * 100.0 + ppa_term * 0.20;
-        } else {
-            double ppa_term = (r1 + rf) / 1e6;
-            score = rel_err * 100.0 + ppa_term * 0.20;
+            double ppa_term = (1.0 / (r1 + rf)) * 1e5;
+            score = rel_err * 80.0 + ppa_term * 0.25;
+        } else { // area
+            double ppa_term = (r1 + rf) / 1e5;
+            score = rel_err * 80.0 + ppa_term * 0.25;
         }
 
         if (score < best_score) {
@@ -648,7 +686,7 @@ void synthesize_amp_spec(
     Rg_out = best_rg;
 }
 
-// Synthesize Filter stage E24 R/C components from arbitrary s-plane pole (sigma, wd) or cutoff frequency
+// Synthesize Filter stage E24 R/C components via direct E24 grid optimization for Performance / Area / Power
 void synthesize_filter_pole(
     const std::string& filter_type,
     const std::string& opt_mode,
@@ -662,154 +700,123 @@ void synthesize_filter_pole(
     double tau = 1.0 / std::max(1.0, wn);
     bool is_bpf = (filter_type == "BPF_1ST" || filter_type == "BPF_SK" || filter_type == "BPF_MFB");
 
-    // Performance-first mode: exhaustive E24 search to minimize exact Pole & fc error
-    if (opt_mode == "performance") {
-        auto synth_at_r = [&](double r_base, double& oRf1, double& oCf1, double& oRf2, double& oCf2) -> double {
-            if (filter_type == "LPF_1ST" || filter_type == "HPF_1ST") {
-                oRf1 = r_base;
-                oCf1 = snap_to_e24(1.0 / (sigma * r_base));
-                oRf2 = oRf1; oCf2 = oCf1;
-                double s_act = 1.0 / (oRf1 * oCf1);
-                return std::abs(s_act - sigma) / sigma;
-            }
-            if (filter_type == "LPF_SK") {
-                oRf1 = r_base; oRf2 = r_base;
-                oCf1 = snap_to_e24(1.0 / (sigma * r_base));
-                oCf2 = snap_to_e24(sigma / (wn * wn * r_base));
-                double wn_a = 1.0 / std::sqrt(oRf1 * oRf2 * oCf1 * oCf2);
-                double sig_a = 0.5 * (1.0 / oRf1 + 1.0 / oRf2) / oCf1;
-                double wd_a = (sig_a < wn_a) ? std::sqrt(wn_a * wn_a - sig_a * sig_a) : 0.0;
-                return std::hypot(sig_a - sigma, wd_a - wd) / wn;
-            }
-            if (filter_type == "HPF_SK") {
-                double c_base = snap_to_e24(tau / r_base);
-                oCf1 = c_base; oCf2 = c_base;
-                oRf1 = snap_to_e24(std::max(100.0, sigma / (wn * wn * c_base)));
-                oRf2 = snap_to_e24(std::max(100.0, 1.0 / (sigma * c_base)));
-                double wn_a = 1.0 / std::sqrt(oRf1 * oRf2 * oCf1 * oCf2);
-                double sig_a = 0.5 * (oCf1 + oCf2) / (oRf2 * oCf1 * oCf2);
-                double wd_a = (sig_a < wn_a) ? std::sqrt(wn_a * wn_a - sig_a * sig_a) : 0.0;
-                return std::hypot(sig_a - sigma, wd_a - wd) / wn;
-            }
-            if (filter_type == "LPF_MFB") {
-                oRf1 = r_base; oRf2 = r_base;
-                oCf1 = snap_to_e24(1.5 / (sigma * r_base));
-                oCf2 = snap_to_e24((2.0 * sigma) / (3.0 * wn * wn * r_base));
-                double wn_a = 1.0 / std::sqrt(oRf1 * oRf2 * oCf1 * oCf2);
-                double sig_a = 0.5 * (2.0 / oRf1 + 1.0 / oRf2) / oCf1;
-                double wd_a = (sig_a < wn_a) ? std::sqrt(wn_a * wn_a - sig_a * sig_a) : 0.0;
-                return std::hypot(sig_a - sigma, wd_a - wd) / wn;
-            }
-            if (filter_type == "HPF_MFB") {
-                double c_base = snap_to_e24(tau / r_base);
-                oCf1 = c_base; oCf2 = c_base;
-                oRf1 = snap_to_e24(std::max(100.0, (2.0 * sigma) / (3.0 * wn * wn * c_base)));
-                oRf2 = snap_to_e24(std::max(100.0, 1.5 / (sigma * c_base)));
-                double wn_a = 1.0 / std::sqrt(oRf1 * oRf2 * oCf1 * oCf2);
-                double sig_a = 0.5 * (2.0 * oCf1 + oCf2) / (oRf2 * oCf1 * oCf2);
-                double wd_a = (sig_a < wn_a) ? std::sqrt(wn_a * wn_a - sig_a * sig_a) : 0.0;
-                return std::hypot(sig_a - sigma, wd_a - wd) / wn;
-            }
-            // BPF stage 1 only (stage 2 optimized separately below)
+    auto synth_at_r = [&](double r_base, double& oRf1, double& oCf1, double& oRf2, double& oCf2) -> double {
+        if (filter_type == "LPF_1ST" || filter_type == "HPF_1ST") {
             oRf1 = r_base;
-            oCf1 = snap_to_e24(1.0 / (wn * r_base));
-            oRf2 = r_base; oCf2 = oCf1;
-            double wn_a = 1.0 / (oRf1 * oCf1);
-            return std::abs(wn_a - wn) / wn;
-        };
+            oCf1 = snap_to_e24(1.0 / (sigma * r_base));
+            oRf2 = oRf1; oCf2 = oCf1;
+            double s_act = 1.0 / (oRf1 * oCf1);
+            return std::abs(s_act - sigma) / sigma;
+        }
+        if (filter_type == "LPF_SK") {
+            oRf1 = r_base; oRf2 = r_base;
+            oCf1 = snap_to_e24(1.0 / (sigma * r_base));
+            oCf2 = snap_to_e24(sigma / (wn * wn * r_base));
+            double wn_a = 1.0 / std::sqrt(oRf1 * oRf2 * oCf1 * oCf2);
+            double sig_a = 0.5 * (1.0 / oRf1 + 1.0 / oRf2) / oCf1;
+            double wd_a = (sig_a < wn_a) ? std::sqrt(wn_a * wn_a - sig_a * sig_a) : 0.0;
+            return std::hypot(sig_a - sigma, wd_a - wd) / wn;
+        }
+        if (filter_type == "HPF_SK") {
+            double c_base = snap_to_e24(tau / r_base);
+            oCf1 = c_base; oCf2 = c_base;
+            oRf1 = snap_to_e24(std::max(100.0, sigma / (wn * wn * c_base)));
+            oRf2 = snap_to_e24(std::max(100.0, 1.0 / (sigma * c_base)));
+            double wn_a = 1.0 / std::sqrt(oRf1 * oRf2 * oCf1 * oCf2);
+            double sig_a = 0.5 * (oCf1 + oCf2) / (oRf2 * oCf1 * oCf2);
+            double wd_a = (sig_a < wn_a) ? std::sqrt(wn_a * wn_a - sig_a * sig_a) : 0.0;
+            return std::hypot(sig_a - sigma, wd_a - wd) / wn;
+        }
+        if (filter_type == "LPF_MFB") {
+            oRf1 = r_base; oRf2 = r_base;
+            oCf1 = snap_to_e24(1.5 / (sigma * r_base));
+            oCf2 = snap_to_e24((2.0 * sigma) / (3.0 * wn * wn * r_base));
+            double wn_a = 1.0 / std::sqrt(oRf1 * oRf2 * oCf1 * oCf2);
+            double sig_a = 0.5 * (2.0 / oRf1 + 1.0 / oRf2) / oCf1;
+            double wd_a = (sig_a < wn_a) ? std::sqrt(wn_a * wn_a - sig_a * sig_a) : 0.0;
+            return std::hypot(sig_a - sigma, wd_a - wd) / wn;
+        }
+        if (filter_type == "HPF_MFB") {
+            double c_base = snap_to_e24(tau / r_base);
+            oCf1 = c_base; oCf2 = c_base;
+            oRf1 = snap_to_e24(std::max(100.0, (2.0 * sigma) / (3.0 * wn * wn * c_base)));
+            oRf2 = snap_to_e24(std::max(100.0, 1.5 / (sigma * c_base)));
+            double wn_a = 1.0 / std::sqrt(oRf1 * oRf2 * oCf1 * oCf2);
+            double sig_a = 0.5 * (2.0 * oCf1 + oCf2) / (oRf2 * oCf1 * oCf2);
+            double wd_a = (sig_a < wn_a) ? std::sqrt(wn_a * wn_a - sig_a * sig_a) : 0.0;
+            return std::hypot(sig_a - sigma, wd_a - wd) / wn;
+        }
+        // BPF stage 1 (HPF @ fL)
+        oRf1 = r_base;
+        oCf1 = snap_to_e24(1.0 / (wn * r_base));
+        oRf2 = r_base; oCf2 = oCf1;
+        double wn_a = 1.0 / (oRf1 * oCf1);
+        return std::abs(wn_a - wn) / wn;
+    };
 
-        double best_err = 1e30;
-        double bRf1 = 10000.0, bCf1 = 10e-9, bRf2 = 10000.0, bCf2 = 10e-9;
-        for (int dec = 3; dec <= 5; ++dec) {
+    double r_lo = (opt_mode == "power") ? 270e3 : ((opt_mode == "area") ? 4.7e3 : 10e3);
+    double r_hi = (opt_mode == "power") ? 680e3 : ((opt_mode == "area") ? 470e3 : 330e3);
+
+    double best_score = 1e30;
+    double bRf1 = 10000.0, bCf1 = 10e-9, bRf2 = 10000.0, bCf2 = 10e-9;
+
+    for (int dec = 3; dec <= 6; ++dec) {
+        double sc = std::pow(10.0, dec);
+        for (int i = 0; i < 24; ++i) {
+            double rb = E24_BASE[i] * sc;
+            if (rb < r_lo || rb > r_hi) continue;
+            double cRf1, cCf1, cRf2, cCf2;
+            double err = synth_at_r(rb, cRf1, cCf1, cRf2, cCf2);
+            double flt_area = K_R_AREA_OHM * (cRf1 + cRf2) + K_C_AREA_F * (cCf1 + cCf2);
+
+            double score = 0.0;
+            if (opt_mode == "performance") {
+                // Strictly minimize pole error first; among equal-error decade equivalents, pick smallest area
+                score = err * 1000.0 + (flt_area / 1e6);
+            } else if (opt_mode == "area") {
+                // Minimize filter layout area directly while keeping pole error within ~4.5%
+                double err_pen = (err > 0.045) ? (err * 50.0) : (err * 0.5);
+                score = (flt_area / 3000.0) + err_pen;
+            } else { // power
+                // Maximize impedance (minimize reactive & resistive currents) while keeping pole error within ~4%
+                double err_pen = (err > 0.045) ? (err * 50.0) : (err * 2.0);
+                score = (1.0e6 / std::max(1e3, cRf1 + cRf2)) + err_pen;
+            }
+            if (score < best_score) {
+                best_score = score;
+                bRf1 = cRf1; bCf1 = cCf1; bRf2 = cRf2; bCf2 = cCf2;
+            }
+        }
+    }
+
+    if (is_bpf) {
+        double wn2 = 2.0 * M_PI * std::max(10.0, fc2_bpf);
+        double best_s2 = 1e30;
+        for (int dec = 3; dec <= 6; ++dec) {
             double sc = std::pow(10.0, dec);
             for (int i = 0; i < 24; ++i) {
-                double rb = E24_BASE[i] * sc;
-                if (rb < 2.2e3 || rb > 220e3) continue;
-                double cRf1, cCf1, cRf2, cCf2;
-                double err = synth_at_r(rb, cRf1, cCf1, cRf2, cCf2);
-                // Slight tie-breaker toward 20 kOhm mid-impedance
-                double score = err + 1e-4 * std::abs(std::log10(rb) - std::log10(20000.0));
-                if (score < best_err) {
-                    best_err = score;
-                    bRf1 = cRf1; bCf1 = cCf1; bRf2 = cRf2; bCf2 = cCf2;
+                double rb2 = E24_BASE[i] * sc;
+                if (rb2 < r_lo || rb2 > r_hi) continue;
+                double cb2 = snap_to_e24(1.0 / (wn2 * rb2));
+                double e2 = std::abs(1.0 / (rb2 * cb2) - wn2) / wn2;
+                double a2 = K_R_AREA_OHM * rb2 + K_C_AREA_F * cb2;
+                double s2 = 0.0;
+                if (opt_mode == "performance") {
+                    s2 = e2 * 1000.0 + (a2 / 1e6);
+                } else if (opt_mode == "area") {
+                    s2 = (a2 / 3000.0) + ((e2 > 0.045) ? e2 * 50.0 : e2 * 0.5);
+                } else {
+                    s2 = (1.0e6 / rb2) + ((e2 > 0.045) ? e2 * 50.0 : e2 * 2.0);
+                }
+                if (s2 < best_s2) {
+                    best_s2 = s2;
+                    bRf2 = rb2; bCf2 = cb2;
                 }
             }
         }
-        if (is_bpf) {
-            double wn2 = 2.0 * M_PI * std::max(10.0, fc2_bpf);
-            double best_e2 = 1e30;
-            for (int dec = 3; dec <= 5; ++dec) {
-                double sc = std::pow(10.0, dec);
-                for (int i = 0; i < 24; ++i) {
-                    double rb2 = E24_BASE[i] * sc;
-                    if (rb2 < 2.2e3 || rb2 > 220e3) continue;
-                    double cb2 = snap_to_e24(1.0 / (wn2 * rb2));
-                    double e2 = std::abs(1.0 / (rb2 * cb2) - wn2) / wn2 + 1e-4 * std::abs(std::log10(rb2) - std::log10(20000.0));
-                    if (e2 < best_e2) {
-                        best_e2 = e2;
-                        bRf2 = rb2; bCf2 = cb2;
-                    }
-                }
-            }
-        }
-        Rf1 = bRf1; Cf1 = bCf1; Rf2 = bRf2; Cf2 = bCf2;
-        return;
     }
 
-    // Choose optimal base R for Area vs Power
-    double r_opt = std::sqrt((K_C_AREA_F / K_R_AREA_OHM) * tau);
-    if (opt_mode == "power") {
-        // High-impedance scaling to minimize signal & reactive currents
-        r_opt = std::max(r_opt * 6.0, 220e3);
-        r_opt = std::min(r_opt, 2.2e6);
-    } else {
-        r_opt = std::max(1.0e3, std::min(220e3, r_opt));
-    }
-
-    if (filter_type == "LPF_1ST" || filter_type == "HPF_1ST") {
-        double p = sigma;
-        double r_base = snap_to_e24(r_opt);
-        double c_base = snap_to_e24(1.0 / (p * r_base));
-        Rf1 = r_base; Cf1 = c_base;
-        Rf2 = r_base; Cf2 = c_base;
-    }
-    else if (filter_type == "LPF_SK") {
-        double r_base = snap_to_e24(r_opt);
-        Rf1 = r_base; Rf2 = r_base;
-        Cf1 = snap_to_e24(1.0 / (sigma * r_base));
-        Cf2 = snap_to_e24(sigma / (wn * wn * r_base));
-    }
-    else if (filter_type == "HPF_SK") {
-        double c_base = snap_to_e24(tau / r_opt);
-        Cf1 = c_base; Cf2 = c_base;
-        Rf1 = snap_to_e24(std::max(100.0, sigma / (wn * wn * c_base)));
-        Rf2 = snap_to_e24(std::max(100.0, 1.0 / (sigma * c_base)));
-    }
-    else if (filter_type == "LPF_MFB") {
-        double r_base = snap_to_e24(r_opt);
-        Rf1 = r_base; Rf2 = r_base;
-        Cf1 = snap_to_e24(1.5 / (sigma * r_base));
-        Cf2 = snap_to_e24((2.0 * sigma) / (3.0 * wn * wn * r_base));
-    }
-    else if (filter_type == "HPF_MFB") {
-        double c_base = snap_to_e24(tau / r_opt);
-        Cf1 = c_base; Cf2 = c_base;
-        Rf1 = snap_to_e24(std::max(100.0, (2.0 * sigma) / (3.0 * wn * wn * c_base)));
-        Rf2 = snap_to_e24(std::max(100.0, 1.5 / (sigma * c_base)));
-    }
-    else if (is_bpf) {
-        double r1_b = snap_to_e24(r_opt);
-        double c1_b = snap_to_e24(1.0 / (wn * r1_b));
-        double wn2 = 2.0 * M_PI * std::max(10.0, fc2_bpf);
-        double tau2 = 1.0 / wn2;
-        double r2_opt = std::sqrt((K_C_AREA_F / K_R_AREA_OHM) * tau2);
-        if (opt_mode == "power") r2_opt = std::min(2.2e6, std::max(r2_opt * 6.0, 220e3));
-        else r2_opt = std::max(1.0e3, std::min(220e3, r2_opt));
-        double r2_b = snap_to_e24(r2_opt);
-        double c2_b = snap_to_e24(1.0 / (wn2 * r2_b));
-        Rf1 = r1_b; Cf1 = c1_b;
-        Rf2 = r2_b; Cf2 = c2_b;
-    }
+    Rf1 = bRf1; Cf1 = bCf1; Rf2 = bRf2; Cf2 = bCf2;
 }
 
 mjson::Value solve(const mjson::Value& req) {
@@ -831,6 +838,7 @@ mjson::Value solve(const mjson::Value& req) {
     double p_max_uw    = std::max(1.0, req.get_num("p_max_uw", 1000.0));
     double a_max_um2   = std::max(100.0, req.get_num("a_max_um2", 20000.0));
     double iq_ua       = std::max(0.1, req.get_num("iq_ua", 1.0));
+    double v_rail      = std::max(1.0, std::min(50.0, req.get_num("v_supply", V_RAIL)));
 
     double fc1 = std::max(1.0, req.get_num("fc1", 1000.0));
     double fc2 = std::max(fc1 + 10.0, req.get_num("fc2", 5000.0));
@@ -844,7 +852,7 @@ mjson::Value solve(const mjson::Value& req) {
 
     if (spec_mode == "fc") {
         double wn_t = 2.0 * M_PI * fc1;
-        if (is_1st) {
+        if (is_1st || filter_type == "BPF_1ST") {
             pole_sigma = wn_t;
             pole_wd = 0.0;
         } else {
@@ -980,11 +988,12 @@ mjson::Value solve(const mjson::Value& req) {
     }
 
     // Layout Area & Rigorous MNA Power Calculation
-    double est_area_um2 = compute_area_um2(amp_type, filter_type, R1, Rf, Rg, Rf1, Cf1, Rf2, Cf2);
+    AreaBreakdown ab = compute_area_detail(amp_type, filter_type, R1, Rf, Rg, Rf1, Cf1, Rf2, Cf2);
+    double est_area_um2 = ab.area_total_um2;
     PowerBreakdown pb = compute_power_mna(
         amp_type, opamp_mode, filter_type,
         R1, Rf, Rg, Rf1, Cf1, Rf2, Cf2,
-        v1_dc, v1_ac, v1_freq, v2_dc, v2_ac, v2_freq, iq_ua
+        v1_dc, v1_ac, v1_freq, v2_dc, v2_ac, v2_freq, iq_ua, v_rail
     );
 
     // 1. Frequency Domain Sweep (Bode Plot: 220 log-spaced points from 10 Hz to 1 MHz)
@@ -1033,7 +1042,7 @@ mjson::Value solve(const mjson::Value& req) {
     double gain_error_pct = std::abs(gain_actual - target_gain) / std::max(1e-6, target_gain) * 100.0;
 
     bool pass_gain  = (gain_error_pct <= 5.0);
-    bool pass_pole  = (pole_error_pct <= 8.0);
+    bool pass_pole  = ((is_bpf ? fc_error_pct : pole_error_pct) <= 8.0);
     bool pass_power = (pb.p_total_uw <= p_max_uw);
     bool pass_area  = (est_area_um2 <= a_max_um2);
     bool pass_spec  = pass_gain && pass_pole && pass_power && pass_area;
@@ -1107,7 +1116,8 @@ mjson::Value solve(const mjson::Value& req) {
 
     bool is_clipped = false;
     double sq_err_sum = 0.0;
-    double peak_val = -1e9;
+    double max_val = -1e9;
+    double min_val =  1e9;
     double final_val = 0.0;
 
     for (int i = 0; i <= N_TIME; ++i) {
@@ -1119,15 +1129,16 @@ mjson::Value solve(const mjson::Value& req) {
         derivs(x1, x2, u0, k1_1, k1_2, y_cur);
 
         double y_clipped = y_cur;
-        if (y_clipped > V_RAIL) { y_clipped = V_RAIL; is_clipped = true; }
-        if (y_clipped < -V_RAIL) { y_clipped = -V_RAIL; is_clipped = true; }
+        if (y_clipped > v_rail) { y_clipped = v_rail; is_clipped = true; }
+        if (y_clipped < -v_rail) { y_clipped = -v_rail; is_clipped = true; }
 
         double y_ref_cur = 0.0;
         derivs(x1_ref, x2_ref, u0, k1_1, k1_2, y_ref_cur);
         double err = y_cur - y_ref_cur;
         sq_err_sum += err * err;
 
-        if (y_clipped > peak_val) peak_val = y_clipped;
+        if (y_clipped > max_val) max_val = y_clipped;
+        if (y_clipped < min_val) min_val = y_clipped;
         final_val = y_clipped;
 
         arr_t.push(t * 1000.0);
@@ -1166,8 +1177,10 @@ mjson::Value solve(const mjson::Value& req) {
 
     double rk4_rmse = std::sqrt(sq_err_sum / (N_TIME + 1));
     double overshoot_pct = 0.0;
-    if (std::abs(final_val) > 1e-4 && peak_val > final_val) {
-        overshoot_pct = (peak_val - final_val) / std::abs(final_val) * 100.0;
+    if (final_val > 1e-4 && max_val > final_val) {
+        overshoot_pct = (max_val - final_val) / final_val * 100.0;
+    } else if (final_val < -1e-4 && min_val < final_val) {
+        overshoot_pct = (final_val - min_val) / std::abs(final_val) * 100.0;
     }
 
 
@@ -1176,7 +1189,7 @@ mjson::Value solve(const mjson::Value& req) {
     // Uses std::mt19937 + std::normal_distribution, computes E[X], Var[X] = E[X^2] - E[X]^2
     // =========================================================================
     double mc_tol_pct = std::max(0.1, std::min(30.0, req.get_num("mc_tol_pct", 5.0)));
-    int mc_trials = static_cast<int>(std::max(100.0, std::min(5000.0, req.get_num("mc_trials", 1000.0))));
+    int mc_trials = static_cast<int>(std::max(10.0, std::min(10000.0, req.get_num("mc_trials", 1000.0))));
     unsigned int mc_seed = static_cast<unsigned int>(std::max(1.0, req.get_num("mc_seed", 42.0)));
 
     std::mt19937 mc_gen(mc_seed);
@@ -1242,9 +1255,13 @@ mjson::Value solve(const mjson::Value& req) {
 
     // =========================================================================
     // [EE370 3주차 + 4-2주차 응용]
-    // (A) dt = 2^-k Binary-Exact Step Benchmark: SNR (dB) vs chrono elapsed time
-    // (B) Least Square Method (LSM) Normal Eq (A^T A)^-1 A^T z for Exponential Fit
+    // (A) dt = 2^-k Binary-Exact Step Benchmark (k = 2 .. bench_k_max): SNR vs chrono time
+    // (B) Least Square Method (LSM) Normal Eq (A^T A)^-1 A^T z with adjustable noise & N
     // =========================================================================
+    int bench_k_max = static_cast<int>(std::max(5.0, std::min(11.0, req.get_num("bench_k_max", 8.0))));
+    double lsm_noise_pct = std::max(0.5, std::min(25.0, req.get_num("lsm_noise_pct", 3.5)));
+    int N_LSM = static_cast<int>(std::max(10.0, std::min(200.0, req.get_num("lsm_samples", 40.0))));
+
     double tau_true = 1.0 / std::max(1.0, 2.0 * M_PI * fc1_actual);
     double T_bench = 4.0 * tau_true;
 
@@ -1256,7 +1273,7 @@ mjson::Value solve(const mjson::Value& req) {
     mjson::Value arr_t_r = mjson::Value::make_array();
 
     const int REPS = 250; // repeat for stable chrono measurement (Week 3 slide tip)
-    for (int k = 4; k <= 10; ++k) {
+    for (int k = 2; k <= bench_k_max; ++k) {
         int n_steps = 1 << k; // N = 2^k => dt = T * 2^-k (minimizes IEEE-754 accumulation error)
         double h = T_bench / static_cast<double>(n_steps);
 
@@ -1279,7 +1296,7 @@ mjson::Value solve(const mjson::Value& req) {
         }
         auto t1 = std::chrono::steady_clock::now();
         double us_e = std::chrono::duration<double, std::micro>(t1 - t0).count() / REPS;
-        double snr_e = 10.0 * std::log10(std::max(1e-18, sig_p_e) / std::max(1e-18, noi_p_e));
+        double snr_e = 10.0 * std::log10(std::max(1e-26, sig_p_e) / std::max(1e-26, noi_p_e));
 
         // RK4 method benchmark
         auto t2 = std::chrono::steady_clock::now();
@@ -1304,21 +1321,20 @@ mjson::Value solve(const mjson::Value& req) {
         }
         auto t3 = std::chrono::steady_clock::now();
         double us_r = std::chrono::duration<double, std::micro>(t3 - t2).count() / REPS;
-        double snr_r = 10.0 * std::log10(std::max(1e-18, sig_p_r) / std::max(1e-18, noi_p_r));
+        double snr_r = 10.0 * std::log10(std::max(1e-26, sig_p_r) / std::max(1e-26, noi_p_r));
 
         arr_bk.push(static_cast<double>(k));
         arr_bdt.push(h * 1000.0);
-        arr_snr_e.push(std::min(160.0, snr_e));
-        arr_snr_r.push(std::min(160.0, snr_r));
+        arr_snr_e.push(std::min(260.0, snr_e));
+        arr_snr_r.push(std::min(260.0, snr_r));
         arr_t_e.push(std::max(0.01, us_e));
         arr_t_r.push(std::max(0.01, us_r));
     }
 
     // (B) LSM Exponential Curve Fitting: y = b * exp(a * t) => ln(y) = ln(b) + a * t
     // Normal Equations: [sum(t^2), sum(t); sum(t), N] * [a; ln_b] = [sum(t*z); sum(z)]
-    const int N_LSM = 40;
     std::mt19937 lsm_gen(mc_seed + 101);
-    std::normal_distribution<double> meas_noise(0.0, 0.035);
+    std::normal_distribution<double> meas_noise(0.0, lsm_noise_pct / 100.0);
     double v0_lsm = std::min(12.0, std::max(1.0, gain_actual));
 
     std::vector<double> lsm_t(N_LSM), lsm_y(N_LSM);
@@ -1362,21 +1378,19 @@ mjson::Value solve(const mjson::Value& req) {
 
     // =========================================================================
     // [EE370 7주차 응용] Gradient Descent (GD) Circuit Component Optimizer
-    // Minimizes J(w) = (|Av|-Av_t)^2/Av_t^2 + (fc-fc_t)^2/fc_t^2 + lambda*PPA
+    // Minimizes J(u) = (|Av|-Av_t)^2/Av_t^2 + (fc-fc_t)^2/fc_t^2 + lambda*PPA
     // =========================================================================
-    double gd_lr = std::max(0.005, std::min(0.5, req.get_num("gd_lr", 0.08)));
-    int gd_epochs = static_cast<int>(std::max(20.0, std::min(400.0, req.get_num("gd_epochs", 120.0))));
+    double gd_lr = std::max(0.001, std::min(0.5, req.get_num("gd_lr", 0.03)));
+    int gd_epochs = static_cast<int>(std::max(5.0, std::min(500.0, req.get_num("gd_epochs", 100.0))));
 
     // Optimize in log-space u = [ln(R1), ln(Rf), ln(Rf1), ln(Cf1)] so values stay positive
-    // Start intentionally offset from target so GD convergence trajectory is clear
     double u_r1  = std::log(std::max(1000.0, R1 * 0.72));
     double u_rf  = std::log(std::max(1000.0, Rf * 1.38));
     double u_rf1 = std::log(std::max(1000.0, Rf1 * 1.45));
     double u_cf1 = std::log(std::max(1e-12, Cf1 * 1.25));
 
-    int n_opamps_gd = ((amp_type == "Instrumentation") ? 3 : 1) +
-        ((filter_type == "LPF_1ST" || filter_type == "HPF_1ST" || filter_type == "BPF_1ST") ? 0 :
-         ((filter_type == "BPF_SK" || filter_type == "BPF_MFB") ? 2 : 1));
+    double cf2_ratio = Cf2 / std::max(1e-15, Cf1);
+    double rf2_ratio = Rf2 / std::max(1.0, Rf1);
 
     auto eval_gd = [&](double lr1, double lrf, double lrf1, double lcf1,
                        double& out_g, double& out_fc, double& out_area, double& out_pow) -> double {
@@ -1393,8 +1407,6 @@ mjson::Value solve(const mjson::Value& req) {
             out_g = c_rf / c_r1;
         }
 
-        double cf2_ratio = Cf2 / std::max(1e-15, Cf1);
-        double rf2_ratio = Rf2 / std::max(1.0, Rf1);
         double c_rf2 = c_rf1 * rf2_ratio;
         double c_cf2 = c_cf1 * cf2_ratio;
 
@@ -1404,9 +1416,12 @@ mjson::Value solve(const mjson::Value& req) {
             out_fc = 1.0 / (2.0 * M_PI * std::sqrt(c_rf1 * c_rf2 * c_cf1 * c_cf2));
         }
 
-        out_area = n_opamps_gd * AREA_OPAMP + K_R_AREA_OHM * (c_r1 + c_rf + c_rf1 + c_rf2) + K_C_AREA_F * (c_cf1 + c_cf2);
-        double v_rms2 = 0.5 * std::min(V_RAIL, out_g * std::max(0.1, v1_ac)) * std::min(V_RAIL, out_g * std::max(0.1, v1_ac));
-        out_pow = (n_opamps_gd * 2.0 * V_RAIL * iq_ua) + (v_rms2 / std::max(200.0, c_r1 + c_rf) + v_rms2 / std::max(200.0, c_rf1 + c_rf2)) * 1e6;
+        out_area = compute_area_um2(amp_type, filter_type, c_r1, c_rf, Rg, c_rf1, c_cf1, c_rf2, c_cf2);
+        double v_rms2 = 0.5 * std::min(v_rail, out_g * std::max(0.1, v1_ac)) * std::min(v_rail, out_g * std::max(0.1, v1_ac));
+        int n_op = ((amp_type == "Instrumentation") ? 3 : 1) +
+            ((filter_type == "LPF_1ST" || filter_type == "HPF_1ST" || filter_type == "BPF_1ST") ? 0 :
+             ((filter_type == "BPF_SK" || filter_type == "BPF_MFB") ? 2 : 1));
+        out_pow = (n_op * 2.0 * v_rail * iq_ua) + (v_rms2 / std::max(200.0, c_r1 + c_rf) + v_rms2 / std::max(200.0, c_rf1 + c_rf2)) * 1e6;
 
         double eg = (out_g - target_gain) / std::max(0.1, target_gain);
         double ef = (out_fc - fc1) / std::max(1.0, fc1);
@@ -1452,15 +1467,47 @@ mjson::Value solve(const mjson::Value& req) {
         u_cf1 = std::max(std::log(1e-11),  std::min(std::log(1e-5),  u_cf1 - gd_lr * clip_g(g_cf1)));
     }
 
-    double gd_opt_R1  = snap_to_e24(std::exp(u_r1));
-    double gd_opt_Rf  = snap_to_e24(std::exp(u_rf));
-    double gd_opt_Rf1 = snap_to_e24(std::exp(u_rf1));
-    double gd_opt_Cf1 = snap_to_e24(std::exp(u_cf1));
-    double gd_opt_Rf2 = snap_to_e24(std::exp(u_rf1) * (Rf2 / std::max(1.0, Rf1)));
-    double gd_opt_Cf2 = snap_to_e24(std::exp(u_cf1) * (Cf2 / std::max(1e-15, Cf1)));
+    // Neighborhood E24 pair search around continuous GD optimum to avoid quantization drift
+    double cont_r1  = std::exp(u_r1);
+    double cont_rf  = std::exp(u_rf);
+    double cont_rf1 = std::exp(u_rf1);
+    double cont_cf1 = std::exp(u_cf1);
+    double ratio_rf_r1 = cont_rf / std::max(1.0, cont_r1);
+    double prod_rc_target = cont_rf1 * cont_cf1;
+
+    double gd_opt_R1 = snap_to_e24(cont_r1);
+    double gd_opt_Rf = snap_to_e24(gd_opt_R1 * ratio_rf_r1);
+    double best_r_err = 1e30;
+    for (double mult : {0.82, 0.91, 1.0, 1.1, 1.2}) {
+        double cr1 = snap_to_e24(cont_r1 * mult);
+        double crf = snap_to_e24(cr1 * ratio_rf_r1);
+        double err = std::abs((crf / cr1) - ratio_rf_r1) / std::max(1e-6, ratio_rf_r1);
+        if (err < best_r_err) { best_r_err = err; gd_opt_R1 = cr1; gd_opt_Rf = crf; }
+    }
+
+    double gd_opt_Rf1 = snap_to_e24(cont_rf1);
+    double gd_opt_Cf1 = snap_to_e24(prod_rc_target / std::max(1.0, gd_opt_Rf1));
+    double gd_opt_Rf2 = snap_to_e24(gd_opt_Rf1 * rf2_ratio);
+    double gd_opt_Cf2 = snap_to_e24(gd_opt_Cf1 * cf2_ratio);
+    double best_rc_err = 1e30;
+    for (double mult : {0.82, 0.91, 1.0, 1.1, 1.2}) {
+        double crf1 = snap_to_e24(cont_rf1 * mult);
+        double ccf1 = snap_to_e24(prod_rc_target / std::max(1.0, crf1));
+        double crf2 = snap_to_e24(crf1 * rf2_ratio);
+        double ccf2 = snap_to_e24(ccf1 * cf2_ratio);
+        double fc_c = (filter_type == "LPF_1ST" || filter_type == "HPF_1ST" || is_bpf)
+            ? (1.0 / (2.0 * M_PI * crf1 * ccf1))
+            : (1.0 / (2.0 * M_PI * std::sqrt(crf1 * crf2 * ccf1 * ccf2)));
+        double err = std::abs(fc_c - gd_final_fc) / std::max(1.0, gd_final_fc);
+        if (err < best_rc_err) {
+            best_rc_err = err;
+            gd_opt_Rf1 = crf1; gd_opt_Cf1 = ccf1; gd_opt_Rf2 = crf2; gd_opt_Cf2 = ccf2;
+        }
+    }
 
     mjson::Value out = mjson::Value::make_object();
     out.set("status", "ok");
+    out.set("v_supply", v_rail);
     out.set("R1", R1);
     out.set("Rf", Rf);
     out.set("Rg", Rg);
@@ -1472,6 +1519,7 @@ mjson::Value solve(const mjson::Value& req) {
     out.set("gain2_ideal", g2_eff);
     out.set("gain_actual", gain_actual);
     out.set("gain_error_pct", gain_error_pct);
+    out.set("fc1_target", fc1);
     out.set("fc1_actual", fc1_actual);
     out.set("fc2_actual", fc2_actual);
     out.set("fc_error_pct", fc_error_pct);
@@ -1491,6 +1539,9 @@ mjson::Value solve(const mjson::Value& req) {
 
     // PPA & Spec Pass/Fail metrics
     out.set("est_area_um2", est_area_um2);
+    out.set("area_opamp_um2", ab.area_opamp_um2);
+    out.set("area_res_um2", ab.area_res_um2);
+    out.set("area_cap_um2", ab.area_cap_um2);
     out.set("est_power_uw", pb.p_total_uw);
     out.set("p_static_uw", pb.p_static_uw);
     out.set("p_res_amp_uw", pb.p_res_amp_uw);
@@ -1548,6 +1599,9 @@ mjson::Value solve(const mjson::Value& req) {
     out.set("lsm_fc_est_hz", fc_est);
     out.set("lsm_fc_err_pct", lsm_fc_err_pct);
     out.set("lsm_r2", lsm_r2);
+    out.set("bench_k_max", static_cast<double>(bench_k_max));
+    out.set("lsm_noise_pct", lsm_noise_pct);
+    out.set("lsm_samples", static_cast<double>(N_LSM));
 
     // [EE370 7주차] Gradient Descent Optimization
     out.set("gd_epochs", arr_gd_ep);
