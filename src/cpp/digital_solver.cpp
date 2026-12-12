@@ -357,9 +357,10 @@ mjson::Value solve_mux_tree(const mjson::Value& req) {
     mjson::Value wf_data = mjson::Value::make_array();
     for (int ch = 0; ch <= depth; ++ch) wf_data.push(mjson::Value::make_array());
 
-    int n_steps = std::max(8, std::min(16, mux_n));
+    // Step 0: currently selected channel, Steps 1..mux_n: sweep D0 .. D{N-1}
+    int n_steps = mux_n + 1;
     for (int step = 0; step < n_steps; ++step) {
-        int ss = (step == 0) ? sel : (step & (mux_n - 1));
+        int ss = (step == 0) ? sel : (step - 1);
         for (int b = depth - 1; b >= 0; --b) {
             wf_data.arr_val[depth - 1 - b].push((ss >> b) & 1);
         }
@@ -442,7 +443,13 @@ mjson::Value solve_kmap(const mjson::Value& req) {
     else if (num_vars == 4) active_idx = (A << 3) | (B << 2) | (C << 1) | D;
     else active_idx = (A << 4) | (B << 3) | (C << 2) | (D << 1) | E;
 
-    int active_f = (cells[active_idx] == 1) ? 1 : 0;
+    auto eval_sop = [&](int m) -> int {
+        for (const auto& imp : implicants) {
+            if (((m ^ imp.bits) & ~imp.mask) == 0) return 1;
+        }
+        return 0;
+    };
+    int active_f = eval_sop(active_idx);
 
     int gate_count = (sop == "0" || sop == "1") ? 0 : (static_cast<int>(implicants.size()) + (implicants.size() > 1 ? 1 : 0) + num_vars);
     double tpd_max = (sop == "0" || sop == "1") ? 0.5 : (tpd_not + tpd_and + (implicants.size() > 1 ? tpd_or : 0.0));
@@ -476,7 +483,7 @@ mjson::Value solve_kmap(const mjson::Value& req) {
         for (int v = 0; v < num_vars; ++v) {
             wf_data.arr_val[v].push((m >> (num_vars - 1 - v)) & 1);
         }
-        wf_data.arr_val[num_vars].push(cells[m] == 1 ? 1 : 0);
+        wf_data.arr_val[num_vars].push(eval_sop(m));
     }
 
     mjson::Value out = mjson::Value::make_object();
@@ -550,8 +557,8 @@ mjson::Value solve_ff(const mjson::Value& req) {
         rows.push(r);
 
         for (int half = 0; half < 2; ++half) {
-            int clk_val = (half == 0) ? 1 : 0;
-            int q_out = q_next;
+            int clk_val = (half == 0) ? 0 : 1; // Rising edge (0 -> 1)
+            int q_out = (half == 0) ? q : q_next;
             int idx = 0;
             wf_data.arr_val[idx++].push(clk_val);
             wf_data.arr_val[idx++].push(cur_in1);
@@ -569,7 +576,8 @@ mjson::Value solve_ff(const mjson::Value& req) {
     out.set("status", "ok");
     out.set("circuit_type", "ff");
     out.set("expression", eq);
-    out.set("gate_count", 5);
+    int ff_gates = (ff_type == "JK") ? 4 : ((ff_type == "T") ? 6 : 5);
+    out.set("gate_count", ff_gates);
     out.set("tpd_max_ns", tpd_max);
     out.set("fmax_mhz", fmax_mhz);
     out.set("active_output", "최종 Q(T7)=" + std::to_string(q) + " @ " + std::to_string(static_cast<int>(f_clk_mhz)) + "MHz");
@@ -609,6 +617,9 @@ mjson::Value solve_counter4(const mjson::Value& req) {
     int cnt = q_init;
     for (int cyc = 0; cyc < 8; ++cyc) {
         int rco = (dir == "UP") ? (cnt == 15 ? 1 : 0) : (cnt == 0 ? 1 : 0);
+        int cnt_next = (dir == "UP") ? ((cnt + 1) & 0xF) : ((cnt - 1 + 16) & 0xF);
+        int rco_next = (dir == "UP") ? (cnt_next == 15 ? 1 : 0) : (cnt_next == 0 ? 1 : 0);
+
         mjson::Value r = mjson::Value::make_array();
         r.push("T" + std::to_string(cyc));
         r.push(dir);
@@ -618,23 +629,24 @@ mjson::Value solve_counter4(const mjson::Value& req) {
         rows.push(r);
 
         for (int half = 0; half < 2; ++half) {
-            wf_data.arr_val[0].push(half == 0 ? 1 : 0);
-            wf_data.arr_val[1].push(cnt & 1);
-            wf_data.arr_val[2].push((cnt >> 1) & 1);
-            wf_data.arr_val[3].push((cnt >> 2) & 1);
-            wf_data.arr_val[4].push((cnt >> 3) & 1);
-            wf_data.arr_val[5].push(rco);
+            int c_disp = (half == 0) ? cnt : cnt_next;
+            int r_disp = (half == 0) ? rco : rco_next;
+            wf_data.arr_val[0].push(half == 0 ? 0 : 1); // Rising edge (0 -> 1)
+            wf_data.arr_val[1].push(c_disp & 1);
+            wf_data.arr_val[2].push((c_disp >> 1) & 1);
+            wf_data.arr_val[3].push((c_disp >> 2) & 1);
+            wf_data.arr_val[4].push((c_disp >> 3) & 1);
+            wf_data.arr_val[5].push(r_disp);
         }
 
-        if (dir == "UP") cnt = (cnt + 1) & 0xF;
-        else cnt = (cnt - 1 + 16) & 0xF;
+        cnt = cnt_next;
     }
 
     mjson::Value out = mjson::Value::make_object();
     out.set("status", "ok");
     out.set("circuit_type", "counter4");
     out.set("expression", (dir == "UP") ? "Q(t+1) = (Q(t) + 1) mod 16" : "Q(t+1) = (Q(t) - 1) mod 16");
-    out.set("gate_count", 16);
+    out.set("gate_count", 23);
     out.set("tpd_max_ns", tpd_max);
     out.set("fmax_mhz", fmax_mhz);
     out.set("active_output", dir + " 카운터 (초기값=" + std::to_string(q_init) + ", 동작=" + std::to_string(static_cast<int>(f_clk_mhz)) + "MHz)");
