@@ -211,14 +211,20 @@ class SchematicCanvas(tk.Frame):
             self.canvas.create_text(28, ay - 13, text="V1", font=("Malgun Gothic", 9, "bold"), fill="#0369A1")
             self.canvas.create_line(44, ay - 13, ax - 34, ay - 13, fill="#1E293B", width=2)
             self._draw_opamp(ax, ay, inv_top=False)
-            node_x = ax - 30
-            out_tap_x = ax + 88
-            fb_y = ay + 52
+            # '-' terminal wire exits cleanly LEFT of op-amp before dropping to fb_y
+            node_x = ax - 52
+            gnd_x = max(26, node_x - 102)
+            out_tap_x = ax + 68
+            fb_y = ay + 44
+            gnd_y = fb_y + 22
             self.canvas.create_line(ax - 34, ay + 13, node_x, ay + 13, node_x, fb_y, fill="#1E293B", width=2)
             self._draw_node(node_x, fb_y)
-            self._draw_resistor_h(node_x - 76, fb_y, node_x, r1_txt, "R1", R1, zig_half=14, tag_dy=18)
-            self._draw_gnd(node_x - 76, fb_y)
-            self._draw_resistor_h(node_x, fb_y, out_tap_x, rf_txt, "Rf", Rf, zig_half=15, tag_dy=18)
+            # R1 goes left (label BELOW R1 so it never touches the vertical '-' wire), then vertical drop to GND
+            self._draw_resistor_h(gnd_x, fb_y, node_x, r1_txt, "R1", R1, zig_half=14, tag_dy=17)
+            self.canvas.create_line(gnd_x, fb_y, gnd_x, gnd_y, fill="#1E293B", width=2)
+            self._draw_gnd(gnd_x, gnd_y)
+            # Rf goes right from node_x to out_tap_x (label BELOW Rf aligned cleanly) and up to output
+            self._draw_resistor_h(node_x, fb_y, out_tap_x, rf_txt, "Rf", Rf, zig_half=15, tag_dy=17)
             self.canvas.create_line(out_tap_x, fb_y, out_tap_x, ay, fill="#1E293B", width=2)
             self._draw_node(out_tap_x, ay)
             self.canvas.create_line(ax + 34, ay, stage1_out_x, ay, fill="#1E293B", width=2)
@@ -378,7 +384,7 @@ class SchematicCanvas(tk.Frame):
             self._draw_gnd(p2, ay + 58)
             self.canvas.create_line(p2, ay, fx_end, ay, fill="#1E293B", width=2)
 
-        elif ftype in ("LPF_SK", "LPF_MFB"):
+        elif ftype == "LPF_SK":
             p1 = fx_start + (fx_end - fx_start) * 0.30
             p2 = fx_start + (fx_end - fx_start) * 0.54
             opx = fx_start + (fx_end - fx_start) * 0.81
@@ -394,16 +400,40 @@ class SchematicCanvas(tk.Frame):
             self._draw_cap_h(p1, ay - 56, out_tap, cf1_s, "Cf1", Cf1)
             self.canvas.create_line(out_tap, ay - 56, out_tap, ay, fill="#1E293B", width=2)
             self._draw_node(out_tap, ay)
-            is_mfb = (ftype == "LPF_MFB")
-            self._draw_opamp(opx, ay, inv_top=is_mfb)
-            if is_mfb:
-                self.canvas.create_line(opx - 34, ay + 13, opx - 42, ay + 13, opx - 42, ay + 36, fill="#1E293B", width=2)
-                self._draw_gnd(opx - 42, ay + 36)
-            else:
-                self.canvas.create_line(opx - 34, ay + 13, opx - 42, ay + 13, opx - 42, ay + 38, out_tap, ay + 38, out_tap, ay, fill="#1E293B", width=1.8)
+            self._draw_opamp(opx, ay, inv_top=False)
+            self.canvas.create_line(opx - 34, ay + 13, opx - 44, ay + 13, opx - 44, ay + 38, out_tap, ay + 38, out_tap, ay, fill="#1E293B", width=1.8)
             self.canvas.create_line(opx + 34, ay, fx_end, ay, fill="#1E293B", width=2)
 
-        elif ftype in ("HPF_SK", "HPF_MFB"):
+        elif ftype == "LPF_MFB":
+            # True MFB LPF: Rf1(Vin->p1), Cf1(p1->GND), R3=Rf1(p1->Vout top), Rf2(p1->p2), Cf2(p2->Vout mid), V+->GND
+            p1 = fx_start + (fx_end - fx_start) * 0.28
+            p2 = fx_start + (fx_end - fx_start) * 0.56
+            opx = fx_start + (fx_end - fx_start) * 0.80
+            out_tap = opx + 42
+            self._draw_resistor_h(fx_start, ay - 13, p1, rf1_s, "Rf1", Rf1, zig_half=16)
+            self._draw_node(p1, ay - 13)
+            # Cf1 shunt to GND at p1
+            self._draw_cap_v(p1, ay - 13, ay + 50, cf1_s, "Cf1", Cf1, tag_dx=-16)
+            self._draw_gnd(p1, ay + 50)
+            # Rf2 from p1 to inverting input p2
+            self._draw_resistor_h(p1, ay - 13, p2, rf2_s, "Rf2", Rf2, zig_half=16, tag_dy=17)
+            self._draw_node(p2, ay - 13)
+            self.canvas.create_line(p2, ay - 13, opx - 34, ay - 13, fill="#1E293B", width=2)
+            # Inner feedback Cf2 (p2 -> out_tap)
+            self.canvas.create_line(p2, ay - 13, p2, ay - 44, fill="#1E293B", width=1.8)
+            self._draw_cap_h(p2, ay - 44, out_tap, cf2_s, "Cf2", Cf2, tag_dy=-15)
+            self._draw_node(out_tap, ay - 44)
+            # Outer feedback R3=Rf1 (p1 -> out_tap)
+            self.canvas.create_line(p1, ay - 13, p1, ay - 72, fill="#1E293B", width=1.8)
+            self._draw_resistor_h(p1, ay - 72, out_tap, f"R3={format_eng(Rf1, 'Ω')}", None, None, zig_half=16, tag_dy=-13)
+            self.canvas.create_line(out_tap, ay - 72, out_tap, ay, fill="#1E293B", width=1.8)
+            self._draw_node(out_tap, ay)
+            self._draw_opamp(opx, ay, inv_top=True)
+            self.canvas.create_line(opx - 34, ay + 13, opx - 46, ay + 13, opx - 46, ay + 40, fill="#1E293B", width=2)
+            self._draw_gnd(opx - 46, ay + 40)
+            self.canvas.create_line(opx + 34, ay, fx_end, ay, fill="#1E293B", width=2)
+
+        elif ftype == "HPF_SK":
             p1 = fx_start + (fx_end - fx_start) * 0.30
             p2 = fx_start + (fx_end - fx_start) * 0.54
             opx = fx_start + (fx_end - fx_start) * 0.81
@@ -419,13 +449,37 @@ class SchematicCanvas(tk.Frame):
             self._draw_resistor_h(p1, ay - 56, out_tap, rf1_s, "Rf1", Rf1)
             self.canvas.create_line(out_tap, ay - 56, out_tap, ay, fill="#1E293B", width=2)
             self._draw_node(out_tap, ay)
-            is_mfb = (ftype == "HPF_MFB")
-            self._draw_opamp(opx, ay, inv_top=is_mfb)
-            if is_mfb:
-                self.canvas.create_line(opx - 34, ay + 13, opx - 42, ay + 13, opx - 42, ay + 36, fill="#1E293B", width=2)
-                self._draw_gnd(opx - 42, ay + 36)
-            else:
-                self.canvas.create_line(opx - 34, ay + 13, opx - 42, ay + 13, opx - 42, ay + 38, out_tap, ay + 38, out_tap, ay, fill="#1E293B", width=1.8)
+            self._draw_opamp(opx, ay, inv_top=False)
+            self.canvas.create_line(opx - 34, ay + 13, opx - 44, ay + 13, opx - 44, ay + 38, out_tap, ay + 38, out_tap, ay, fill="#1E293B", width=1.8)
+            self.canvas.create_line(opx + 34, ay, fx_end, ay, fill="#1E293B", width=2)
+
+        elif ftype == "HPF_MFB":
+            # True MFB HPF: Cf1(Vin->p1), Rf1(p1->GND), C3=Cf1(p1->Vout top), Cf2(p1->p2), Rf2(p2->Vout mid), V+->GND
+            p1 = fx_start + (fx_end - fx_start) * 0.28
+            p2 = fx_start + (fx_end - fx_start) * 0.56
+            opx = fx_start + (fx_end - fx_start) * 0.80
+            out_tap = opx + 42
+            self._draw_cap_h(fx_start, ay - 13, p1, cf1_s, "Cf1", Cf1)
+            self._draw_node(p1, ay - 13)
+            # Rf1 shunt to GND at p1
+            self._draw_resistor_v(p1, ay - 13, ay + 50, rf1_s, "Rf1", Rf1, tag_dx=-16)
+            self._draw_gnd(p1, ay + 50)
+            # Cf2 from p1 to inverting input p2
+            self._draw_cap_h(p1, ay - 13, p2, cf2_s, "Cf2", Cf2, tag_dy=18)
+            self._draw_node(p2, ay - 13)
+            self.canvas.create_line(p2, ay - 13, opx - 34, ay - 13, fill="#1E293B", width=2)
+            # Inner feedback Rf2 (p2 -> out_tap)
+            self.canvas.create_line(p2, ay - 13, p2, ay - 44, fill="#1E293B", width=1.8)
+            self._draw_resistor_h(p2, ay - 44, out_tap, rf2_s, "Rf2", Rf2, zig_half=15, tag_dy=-14)
+            self._draw_node(out_tap, ay - 44)
+            # Outer feedback C3=Cf1 (p1 -> out_tap)
+            self.canvas.create_line(p1, ay - 13, p1, ay - 72, fill="#1E293B", width=1.8)
+            self._draw_cap_h(p1, ay - 72, out_tap, f"C3={format_eng(Cf1, 'F')}", None, None, tag_dy=-14)
+            self.canvas.create_line(out_tap, ay - 72, out_tap, ay, fill="#1E293B", width=1.8)
+            self._draw_node(out_tap, ay)
+            self._draw_opamp(opx, ay, inv_top=True)
+            self.canvas.create_line(opx - 34, ay + 13, opx - 46, ay + 13, opx - 46, ay + 40, fill="#1E293B", width=2)
+            self._draw_gnd(opx - 46, ay + 40)
             self.canvas.create_line(opx + 34, ay, fx_end, ay, fill="#1E293B", width=2)
 
         else:  # BPF_SK / BPF_MFB

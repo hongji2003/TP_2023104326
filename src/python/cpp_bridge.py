@@ -71,7 +71,7 @@ class CppEngineBridge:
                 if os.path.exists(vcvars):
                     cmd_str = (
                         f'call "{vcvars}" >nul && '
-                        f'cl /nologo /O2 /EHsc /std:c++17 main.cpp analog_solver.cpp digital_solver.cpp /Fe:"{self.exe_path}"'
+                        f'cl /nologo /O2 /EHsc /std:c++17 /utf-8 main.cpp analog_solver.cpp digital_solver.cpp /Fe:"{self.exe_path}"'
                     )
                     res = subprocess.run(
                         ["cmd", "/c", cmd_str],
