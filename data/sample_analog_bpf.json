@@ -1,0 +1,18 @@
+{
+  "domain": "analog",
+  "amp_type": "Instrumentation",
+  "opamp_mode": "Non-Inverting",
+  "filter_type": "BPF_SK",
+  "time_mode": "sine_noise",
+  "R1": 10000,
+  "Rf": 20000,
+  "Rg": 5000,
+  "fc1": 500,
+  "fc2": 2000,
+  "v1_dc": 0.0,
+  "v1_ac": 0.5,
+  "v1_freq": 1000,
+  "v2_dc": 0.0,
+  "v2_ac": 0.0,
+  "v2_freq": 1000
+}
